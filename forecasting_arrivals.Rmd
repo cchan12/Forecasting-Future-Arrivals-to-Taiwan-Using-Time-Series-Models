@@ -1,0 +1,476 @@
+---
+title: 'Forecasting Future Arrivals to Taiwan: A Time Series Analysis'
+author: "Gina Chan"
+date: "`r Sys.Date()`"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+## Introduction
+This study aims to forecast future arrivals to Taiwan, specifically those that visit for relatives. we will be using arrivals from January 2011 through September 2017 for model training and evaluate its forecasting performance on the remaining 1 year.
+
+## Setting up  
+First, we read the CSV that contains the data we will be using for model building and split the time series to training and testing sets.  
+```{r echo=FALSE}
+library(readr)
+raw_df <- read_csv("taiwan travel purpose.csv")
+raw_df$Period <- as.Date(paste0(raw_df$Period, "-01"))
+
+agg_df <- aggregate(`Visit Relatives` ~ Period, data = raw_df, sum)
+agg_df <- agg_df[order(agg_df$Period), ]
+
+start_year <- as.numeric(format(min(agg_df$Period), "%Y"))
+start_month <- as.numeric(format(min(agg_df$Period), "%m"))
+visit_rel_ts <- ts(agg_df$`Visit Relatives`, start = c(start_year, start_month), frequency = 12)
+```
+```{r echo=FALSE}
+train_end <- c(2017, 9)
+test_start <- c(2017, 10)
+test_end    <- c(2018, 9)
+
+train_ts <- window(visit_rel_ts, end = train_end)
+test_ts  <- window(visit_rel_ts, start = test_start, end = test_end)
+```
+
+## Plot and Seasonal Decomposition
+```{r echo=FALSE}
+plot.ts(train_ts,
+        main = "Monthly 'Visit Relatives' to Taiwan (Jan 2011–Dec 2017)",
+        ylab = "Number of Visitors",
+        xlab = "Year",
+        col  = "steelblue")
+
+decomp_train <- decompose(train_ts, type = "additive")
+plot(decomp_train)
+```
+From the time series plot we can observe a strong annual seasonality represented by a clear spike typically in the first quarter. Aside from the seasonal peaks, the plot also shows high month-to-month volatility. Lastly, the plot does not have any pronounced upward or downward trend. The highs and lows seem to oscillate around roughly the same numbers of visitors.  
+\
+From the decomposition graph, trend component saw a noticeable reduce in "visit relatives" arrival during the mid 2014 - mid 2015 but the numbers returned and then exceeded previous levels. This may have been the cause of the Sunflower Movement and President Ma Ying-jeou's resignation as KMT Chairman both signaled a shift in the political landscape which could have influenced travel decisions.  Seasonal component has a strong repeating positive pattern every January/February most likely because of Chinese New year. The bottom component with both rend and seasonal components removed appear roughly structure-less with constant variance. This suggests that decomposition is capturing most of the predictable patterns. Any remaining autocorrelation in those residuals should be further checked via ACF/PACF.  
+
+## Stationarity & Transformations
+To proceed with modeling, we need a stationary series. No log transform is necessary since the variance appears to be fairly constant over time as seen from the decomposition graph. We treat the series as additive and proceed with differencing alone to achieve stationarity. Once again, looking at the decomposition graph we observe a very clear annual cycle, as such we remove seasonality by seasonal differencing at lag 12 and confirm stationarity with ACF and PACF of $Z_{t}$
+```{r fig.height=3.5, echo=FALSE}
+seas_diff <- diff(train_ts, lag = 12)
+plot.ts(seas_diff,
+        main = "Seasonally Differenced (Lag 12))",
+        ylab = "Seasonal Diff (lag 12)",
+        xlab = "Year",
+        col  = "purple")
+
+diff_series <- diff(seas_diff, differences = 1)
+plot.ts(diff_series,
+        main = "First‐Difference of Seasonally Differenced Series",
+        xlab = "Year",
+        col  = "brown")
+
+par(mfrow = c(1, 2))
+acf(diff_series, lag.max = 36, main = "ACF")
+pacf(diff_series, lag.max = 36, main = "PACF")
+par(mfrow = c(1, 1))
+```
+
+Looking at the ACF plot, apart from the autocorrelation at lag 0, there are no slowly decaying spikes. The only correlations outside the bounds occur at very short lags.  
+The PACF plot has partial autocorrelation at lag 1 but all subsequent lags are well within the bounds too. 
+Taken together, these features indicate that the series now has constant mean and variance with no remaining seasonal pattern. It is now appropriate to fit an ARIMA/SARIMA model.  
+
+## Model Identification
+Nonseasonal part (p, d, q):  
+ACF shows a significant spike at lag 1 suggesting an MA(1) or AR(1) term  
+PACF shows a significant spike at lag 1 suggesting an MA(1) or AR(1) term   
+So we consider both AR(1)MA(1) and pure MA(1)  
+Seasonal part (P, D, Q)[12]:  
+We already seasonally differenced, so D = 1  
+ACF shows a small significant spike at lag 12 suggesting a seasonal MA(1)  
+PACF also hunts at a seasonal AR(1) but the ACF seasonal spike is stronger  
+For that reason we try P = 0, Q = 1 and P = 1, Q = 1  
+\
+Candidate Models:  
+Model 1: SARIMA(0, 1, 1) x (0, 1, 1)[12]  
+Model 2: SARIMA(1, 1, 1) x (0, 1, 1)[12]  
+
+## Model Fitting
+We will fit both models to train_ts and compare their AICs values  
+```{r echo=FALSE}
+fit1 <- arima(train_ts,
+              order    = c(0, 1, 1),
+              seasonal = list(order = c(0, 1, 1), period = 12))
+
+n_train <- length(train_ts) 
+k1 <- length(fit1$coef) + 1
+AIC1 <- fit1$aic
+AICc1 <- AIC1 + (2 * k1 * (k1 + 1)) / (n_train - k1 - 1)
+
+cat("Model 1 coefficients:\n")
+print(fit1$coef)
+cat("\nModel 1 AIC  = ", round(AIC1, 1), 
+    "\nModel 1 AICc = ", round(AICc1, 1), "\n")
+```
+```{r echo=FALSE}
+fit2 <- arima(train_ts,
+              order    = c(1, 1, 1),
+              seasonal = list(order = c(0, 1, 1), period = 12))
+
+k2 <- length(fit2$coef) + 1
+AIC2 <- fit2$aic
+AICc2 <- AIC2 + (2 * k2 * (k2 + 1)) / (n_train - k2 - 1)
+
+cat("Model 2 coefficients:\n")
+print(fit2$coef)
+cat("\nModel 2 AIC  = ", round(AIC2, 1), 
+    "\nModel 2 AICc = ", round(AICc2, 1), "\n")
+```
+Since the two models have identical AICc, we should prioritize the simpler model. In this case the winner would be Model 1.  
+\
+```{r echo=FALSE}
+resid1 <- residuals(fit1)
+
+par(mfrow = c(2, 1))
+plot.ts(resid1,
+        main = "Residuals of SARIMA(0,1,1)×(0,1,1)[12]",
+        ylab = "Residuals",
+        xlab = "Time (2011–2017)",
+        col  = "darkblue")
+abline(h = 0, lty = 2, col = "gray")
+
+acf(resid1, lag.max = 36,
+    main = "ACF of Residuals for SARIMA(0,1,1)×(0,1,1)[12]")
+par(mfrow = c(1, 1))
+
+lb12_1 <- Box.test(resid1, lag = 12, type = "Ljung-Box", fitdf = length(fit1$coef))
+lb24_1 <- Box.test(resid1, lag = 24, type = "Ljung-Box", fitdf = length(fit1$coef))
+
+lb12_1
+lb24_1
+```
+The residuals fluctuate randomly around zero with no visible upward or downward drift. A few larger spikes occur corresponding to the islolated months where arrivals deviated more than usual due to political events, otherwise the residuals show no obvious periodic pattern and remain within the bounds.  
+The ACF of residuals apart from the autocorrelation at lag 0, all other bars lie within the 95% confidence bounds.  
+These diagnostics all indicate that Model 1 has successfully captured the series' dependence structure and is an adequate fit. We can begin forecasting.  
+
+## Forecasting
+```{r echo=FALSE}
+h <- length(test_ts)
+
+fc <- predict(fit1, n.ahead = h)
+point_forecasts <- fc$pred
+se_forecasts    <- fc$se
+
+upper_fc <- point_forecasts + 1.96 * se_forecasts
+lower_fc <- point_forecasts - 1.96 * se_forecasts
+
+time_forecast <- seq(from = 2017 + (10 - 1)/12, by = 1/12, length.out = h)
+
+plot.ts(visit_rel_ts,
+        xlim = c(2011, 2019),
+        ylim = c(min(visit_rel_ts, lower_fc, na.rm = TRUE),
+                 max(visit_rel_ts, upper_fc, na.rm = TRUE)),
+        main = "Forecast vs. Actual: 'Visit Relatives' (Oct 2017–Sep 2018)",
+        ylab = "Number of Visitors",
+        xlab = "Year",
+        col  = "black")
+
+abline(v = 2017 + 9/12, lty = 2, col = "gray50")
+
+lines(time_forecast, point_forecasts, col = "blue", lwd = 2)
+lines(time_forecast, upper_fc, col = "red", lty = 2)
+lines(time_forecast, lower_fc, col = "red", lty = 2)
+
+lines(time_forecast, as.numeric(test_ts), col = "darkgreen", lwd = 2)
+
+legend("topleft",
+       legend = c("Historical (Train)", "Forecast (Point)", "95% CI", "Actual (Test)"),
+       col    = c("black", "blue", "red", "darkgreen"),
+       lty    = c(1, 1, 2, 1),
+       lwd    = c(1, 2, 1, 2),
+       bty    = "n")
+```
+```{r echo=FALSE}
+errors <- point_forecasts - as.numeric(test_ts)
+MAE    <- mean(abs(errors))
+RMSE   <- sqrt(mean(errors^2))
+
+data.frame(Metric = c("MAE", "RMSE"),
+           Value  = c(round(MAE, 1), round(RMSE, 1)))
+```
+The MAE and RMSE indicate that the model's montly forecast has about a 5000-6000 visitor error.  
+
+## Final Specification
+Nonseasonal differencing:  
+$$(1-B)V_{t}$$
+Seasonal differencing:  
+$$(1-B^{12})V_{t}$$
+Since the model has no AR terms, we only include MA factors  
+Nonseasonal MA(1):  
+$$(1 + \theta B)\epsilon_{t}$$
+Seasonal MA(1) at lag 12
+$$(1 + \Theta B^{12})\epsilon_{t}$$
+Together with the known theta values, the Model 1's algebraic form is:  
+$$(1-B)(1-B^{12})V_{t} = (1 - 0.623 B)(1 -0.702 B^{12})\epsilon_{t}$$
+
+## Conclusion
+The goal of the project was to create a time series model that accurately forecasts how many visitors will come to Taiwan to visit relatives in the future and we've successfully achieved it with the model: $(1-B)(1-B^{12})V_{t} = (1 -0.623 B)(1 -0.702 B^{12})\epsilon_{t}$. We have trasformed this model to be stationary, verified the correct models to fit and predicted a result that is within the 95% forecasting intervals. Thus, the model is appropriate for forecasting. Tourism markets could plan around the prediction for marketing campaigns around the expected peaks. Special thanks to Doctor Raya Feldman for clearing any confusions that were encountered while completing the study.  
+
+## References 
+Professor Feldman's lecture slides and notes  
+Kaggle spreadsheet data  
+
+## Appendix 
+```{r echo=TRUE, results='hide', message=FALSE, warning=FALSE, fig.show='hide'}
+library(readr)
+# Read in the CSV file
+raw_df <- read_csv("taiwan travel purpose.csv")
+# Convert the “Period” column from strings to Date objects to be used in ts()
+raw_df$Period <- as.Date(paste0(raw_df$Period, "-01")) 
+
+# Sum all visitors in one month for each month
+agg_df <- aggregate(`Visit Relatives` ~ Period, data = raw_df, sum)
+# Sort the sums by Period
+agg_df <- agg_df[order(agg_df$Period), ]
+
+# Extract the starting year
+start_year <- as.numeric(format(min(agg_df$Period), "%Y"))
+# Extract the starting month
+start_month <- as.numeric(format(min(agg_df$Period), "%m"))
+# Create a monthly time series object
+visit_rel_ts <- ts(agg_df$`Visit Relatives`, start = c(start_year, start_month), frequency = 12) 
+
+# Specify the end of the training period
+train_end <- c(2017, 9)
+# Specify the start of the testing period
+test_start <- c(2017, 10)
+ # Specify the end of the testing period
+test_end    <- c(2018, 9)
+
+# Subset the time series as the training set
+train_ts <- window(visit_rel_ts, end = train_end)
+# Subset the time series as the testing set
+test_ts  <- window(visit_rel_ts, start = test_start, end = test_end) 
+
+# Print the number of observations in the training set
+length(train_ts)
+ # Print the number of observations in the testing set
+length(test_ts)
+
+# Plot the training set 
+plot.ts(train_ts,
+        main = "Monthly 'Visit Relatives' to Taiwan (Jan 2011–Dec 2017)",
+        ylab = "Number of Visitors",
+        xlab = "Year",
+        col  = "steelblue")
+
+# Perform additive decomposition of the training series into trend, seasonal, and remainder
+decomp_train <- decompose(train_ts, type = "additive") 
+ # Plot the decomposition
+plot(decomp_train)
+
+# Apply a seasonal difference of lag 12
+seas_diff <- diff(train_ts, lag = 12)
+# Plot the seasonally differenced series 
+plot.ts(seas_diff,
+        main = "Seasonally Differenced (Lag 12))",
+        ylab = "Seasonal Diff (lag 12)",
+        xlab = "Year",
+        col  = "purple") 
+
+# Apply first difference to remove any remaining trend
+diff_series <- diff(seas_diff, differences = 1) 
+# Plot the doubly differenced series
+plot.ts(diff_series,
+        main = "First‐Difference of Seasonally Differenced Series",
+        xlab = "Year",
+        col  = "brown") 
+
+# Set up side-by-side plot
+par(mfrow = c(1, 2)) 
+# Plot the autocorrelation function of the doubly differenced series
+acf(diff_series, lag.max = 36, main = "ACF") 
+# Plot the partial autocorrelation function of the doubly differenced series
+pacf(diff_series, lag.max = 36, main = "PACF") 
+# Reset the plotting layout to a single plot
+par(mfrow = c(1, 1))
+
+# Fit SARIMA(0,1,1)×(0,1,1)[12] on the original training series
+fit1 <- arima(train_ts,
+              order    = c(0, 1, 1),
+              seasonal = list(order = c(0, 1, 1), period = 12)) 
+
+# Store the length of the training set (n_train = 81)
+n_train <- length(train_ts) 
+# Count the number of estimated parameters
+k1 <- length(fit1$coef) + 1
+# Extract the AIC from the fitted model
+AIC1 <- fit1$aic 
+# Compute the corrected AIC
+AICc1 <- AIC1 + (2 * k1 * (k1 + 1)) / (n_train - k1 - 1)
+
+# Print a header for Model 1
+cat("Model 1 coefficients:\n") 
+# Print the estimated coefficients
+print(fit1$coef)
+# Print Model 1’s AIC and AICc, rounded to one decimal place
+cat("\nModel 1 AIC  = ", round(AIC1, 1), 
+    "\nModel 1 AICc = ", round(AICc1, 1), "\n") 
+
+# Fit SARIMA(1,1,1)×(0,1,1)[12] on the same training series
+fit2 <- arima(train_ts,
+              order    = c(1, 1, 1),
+              seasonal = list(order = c(0, 1, 1), period = 12)) 
+
+# Count the number of parameters in fit2
+k2 <- length(fit2$coef) + 1 
+# Extract AIC from fit2
+AIC2 <- fit2$aic 
+# Compute AICc for fit2
+AICc2 <- AIC2 + (2 * k2 * (k2 + 1)) / (n_train - k2 - 1) 
+ 
+# Print a header for Model 2
+cat("Model 2 coefficients:\n")
+# Print the estimated coefficients
+print(fit2$coef) 
+# Print Model 2’s AIC and AICc, rounded to one decimal place
+cat("\nModel 2 AIC  = ", round(AIC2, 1), 
+    "\nModel 2 AICc = ", round(AICc2, 1), "\n") 
+
+# Extract residuals from Model 1
+resid1 <- residuals(fit1)
+
+par(mfrow = c(2, 1))
+# Plot residuals over time to check for randomness around zero
+plot.ts(resid1,
+        main = "Residuals of SARIMA(0,1,1)×(0,1,1)[12]",
+        ylab = "Residuals",
+        xlab = "Time (2011–2017)",
+        col  = "darkblue")
+# Add a horizontal reference line at zero
+abline(h = 0, lty = 2, col = "gray") 
+
+# Plot the ACF's residuals to check for autocorrelation
+acf(resid1, lag.max = 36,
+    main = "ACF of Residuals for SARIMA(0,1,1)×(0,1,1)[12]") 
+par(mfrow = c(1, 1))
+
+# Perform a Ljung–Box test on residuals up to lag 12
+lb12_1 <- Box.test(resid1, lag = 12, type = "Ljung-Box", fitdf = length(fit1$coef)) 
+# Perform a Ljung–Box test on residuals up to lag 24
+lb24_1 <- Box.test(resid1, lag = 24, type = "Ljung-Box", fitdf = length(fit1$coef)) 
+
+lb12_1
+lb24_1
+
+# Store the number of forecast periods
+h <- length(test_ts) 
+
+# Forecast h steps ahead
+fc <- predict(fit1, n.ahead = h)
+# Extract point forecasts from the prediction object
+point_forecasts <- fc$pred
+# Extract standard errors of the forecasts
+se_forecasts    <- fc$se
+
+# Compute the 95% upper confidence bound
+upper_fc <- point_forecasts + 1.96 * se_forecasts
+# Compute the 95% lower confidence bound
+lower_fc <- point_forecasts - 1.96 * se_forecasts
+
+# Create a time vector for forecasts
+time_forecast <- seq(from = 2017 + (10 - 1)/12, by = 1/12, length.out = h)
+
+# Plot the full original series
+plot.ts(visit_rel_ts,
+        xlim = c(2011, 2019),
+        ylim = c(min(visit_rel_ts, lower_fc, na.rm = TRUE),
+                 max(visit_rel_ts, upper_fc, na.rm = TRUE)),
+        main = "Forecast vs. Actual: 'Visit Relatives' (Oct 2017–Sep 2018)",
+        ylab = "Number of Visitors",
+        xlab = "Year",
+        col  = "black")
+
+# Add a vertical dashed line to separate training and test periods
+abline(v = 2017 + 9/12, lty = 2, col = "gray50")
+
+# Overlay point forecasts
+lines(time_forecast, point_forecasts, col = "blue", lwd = 2)
+# Overlay the 95% forecast upper bound
+lines(time_forecast, upper_fc, col = "red", lty = 2)
+# Overlay the 95% forecast lower bound
+lines(time_forecast, lower_fc, col = "red", lty = 2)
+# Overlay the actual test‐period values
+lines(time_forecast, as.numeric(test_ts), col = "darkgreen", lwd = 2)
+
+# Add a legend explaining line colors and types
+legend("topleft",
+       legend = c("Historical (Train)", "Forecast (Point)", "95% CI", "Actual (Test)"),
+       col    = c("black", "blue", "red", "darkgreen"),
+       lty    = c(1, 1, 2, 1),
+       lwd    = c(1, 2, 1, 2),
+       bty    = "n")
+
+# Compute forecast errors
+errors <- point_forecasts - as.numeric(test_ts)
+# Calculate Mean Absolute Error
+MAE    <- mean(abs(errors))
+# Calculate Root Mean Squared Error 
+RMSE   <- sqrt(mean(errors^2))
+
+# Print MAE and RMSE in a data frame
+data.frame(Metric = c("MAE", "RMSE"),
+           Value  = c(round(MAE, 1), round(RMSE, 1)))
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
